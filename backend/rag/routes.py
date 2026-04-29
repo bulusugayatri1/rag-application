@@ -17,7 +17,9 @@ from backend.utils.file_metadata import add_file, get_file_by_key, get_files
 from backend.utils.logger import load_events, log_event
 from backend.utils.metrics import load as load_metrics
 from backend.utils.metrics import log_error, log_query, log_upload
-from backend.utils.rate_limit import check_rate
+from backend.core.redis_client import check_redis_health
+from backend.middleware.token_limiter import enforce_query_token_limit
+from backend.services.usage_service import increment_token_usage
 
 
 router = APIRouter()
@@ -83,9 +85,12 @@ def score_retrieval(query, chunks, answer):
 
 
 @router.get("/health")
-def health():
+async def health():
+    redis_ok = await check_redis_health()
+    status = "ok" if redis_ok else "degraded"
     return {
-        "status": "ok",
+        "status": status,
+        "redis": "connected" if redis_ok else "down",
         "service": "rag-app",
         "time": time.time(),
     }
@@ -298,7 +303,11 @@ def process_existing_file(req: ProcessExistingFileRequest, user=Depends(get_curr
 
 
 @router.post("/query")
-def query_rag(req: QueryRequest, user=Depends(get_current_user)):
+async def query_rag(
+    req: QueryRequest,
+    user=Depends(get_current_user),
+    _: None = Depends(enforce_query_token_limit),
+):
     username = user["sub"].strip()
     role = user["role"].strip()
 
@@ -307,15 +316,6 @@ def query_rag(req: QueryRequest, user=Depends(get_current_user)):
 
     if not req.chat_id:
         raise HTTPException(status_code=400, detail="chat_id required")
-
-    if not check_rate(username):
-        raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again shortly.")
-
-    if role == "guest":
-        from backend.utils.guest_limit import check_limit
-
-        if not check_limit(username):
-            raise HTTPException(status_code=403, detail="Guest query limit reached")
 
     try:
         history = load_history(username, req.chat_id) or []
@@ -330,6 +330,14 @@ def query_rag(req: QueryRequest, user=Depends(get_current_user)):
             chat_summary=chat_summary,
         )
         chunks = chunks if isinstance(chunks, list) else []
+
+        prompt_tokens = int(generation_metrics.get("prompt_tokens", 0) or 0)
+        completion_tokens = int(generation_metrics.get("completion_tokens", 0) or 0)
+        total_tokens = int(generation_metrics.get("total_tokens", prompt_tokens + completion_tokens) or 0)
+        if total_tokens and not (prompt_tokens or completion_tokens):
+            completion_tokens = total_tokens
+
+        await increment_token_usage(username, prompt_tokens, completion_tokens)
 
         latency_ms = (time.time() - start) * 1000
         evaluation = score_retrieval(req.query, chunks, answer)
@@ -352,7 +360,7 @@ def query_rag(req: QueryRequest, user=Depends(get_current_user)):
             "latency_ms": round(latency_ms, 2),
             "query": req.query,
             "retrieved_chunks": len(chunks),
-            "tokens": generation_metrics.get("total_tokens", 0),
+            "tokens": total_tokens,
             "summary_tokens": memory_metrics.get("summary_total_tokens", 0),
             "chat_summary_updated": memory_metrics.get("chat_summary_updated", False),
             "retrieval_precision_at_k": evaluation["retrieval_precision_at_k"],
@@ -369,9 +377,9 @@ def query_rag(req: QueryRequest, user=Depends(get_current_user)):
             "telemetry": {
                 "latency_ms": round(latency_ms, 2),
                 "retrieved_chunks": len(chunks),
-                "prompt_tokens": generation_metrics.get("prompt_tokens", 0),
-                "completion_tokens": generation_metrics.get("completion_tokens", 0),
-                "total_tokens": generation_metrics.get("total_tokens", 0),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
                 "summary_tokens": memory_metrics.get("summary_total_tokens", 0),
                 "chat_summary_used": memory_metrics.get("chat_summary_used", False),
                 "chat_summary_updated": memory_metrics.get("chat_summary_updated", False),
